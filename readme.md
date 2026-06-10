@@ -1,0 +1,1 @@
+python vagas.py -v cam1.mp4 -c 1 -s setor-norte
