@@ -1,5 +1,5 @@
 # USAGE
-# python vagas.py -v video [-s nome_do_setor] [-c 0 ou 1]
+# python vagas.py -v [video path] -l -s [sector name]
 
 import argparse
 import numpy as np  # type: ignore
@@ -11,12 +11,9 @@ nulo = "sem_nome"
 ap = argparse.ArgumentParser()
 ap.add_argument("-v", "--video", help="path to input video")
 ap.add_argument("-s", "--setor", default=nulo, help="informa o nome do setor")
-ap.add_argument("-a", "--add", type=int, default=0,
-                help="[0] - monitoramento das vagas | [1] - cadastra novo setor")
-ap.add_argument("-d", "--delete", type=int, default=0,
-                help="[0] - nenhuma alteracao | [1] - exlcuir um setor")
-ap.add_argument("-l", "--log", type=int, default=0,
-                help="[0] - não gera log | [1] - gera log")
+ap.add_argument("-a", "--add", action="store_true", help="cadastrar novo setor")
+ap.add_argument("-d", "--delete", action="store_true", help="Deletar setor cadastrado")
+ap.add_argument("-l", "--log", action="store_true", help="gerar log")
 args = vars(ap.parse_args())
 
 
