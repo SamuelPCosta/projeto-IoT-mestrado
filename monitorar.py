@@ -1,28 +1,44 @@
-# USAGE
-# python vagas.py -v video [-s nome_do_setor] [-l 1]
-
 import cv2  # type: ignore
 import numpy as np  # type: ignore
 import json
 import os
 import csv
 import time
+import threading 
 from datetime import datetime
 import funcoesComuns as func
 import access
 from Adafruit_IO import Client # type: ignore
 
-clientREST = Client(username=access.USERNAME, key=access.KEY)
+# Inicialização do Cliente Adafruit IO
+try:
+    clientREST = Client(username=access.USERNAME, key=access.KEY)
+    print(f"[Adafruit IO] Tentando autenticar usuário: {access.USERNAME}...")
+except Exception as e:
+    print(f"[Erro Fatal] Não foi possível carregar as credenciais de access.py: {e}")
+    exit(0)
 
 # VARIÁVEL DE AJUSTE FINO (SENSIBILIDADE DA VALIDAÇÃO ESTATÍSTICA)
 LIMIAR_VARIANCIA = 450.0 
 
-# Controle de intervalo para o plano básico do Adafruit IO
-ADAFRUIT_SEND_INTERVAL = 5
+# CONSTANTE DE TEMPO DO ADAFRUIT
+ADAFRUIT_SEND_INTERVAL = 30  # Intervalo estrito de 30 segundos após envio em bloco
 ARQUIVO_BANCO = 'setores.json'
+FRAMES_CONFIRMACAO = 15 
 
 def grid(lista):
     return cv2.vconcat([cv2.hconcat(im_list_h) for im_list_h in lista])
+
+# Função executada em segundo plano para enviar o bloco de dados sem congelar a tela
+def enviar_bloco_adafruit(lista_payloads):
+    print(f"\n[Adafruit IO] Iniciando envio em bloco de {len(lista_payloads)} feeds...")
+    for feed, payload in lista_payloads:
+        try:
+            clientREST.send(feed, payload)
+            print(f" -> [OK] '{feed}' enviado.")
+        except Exception as e:
+            print(f" -> [ERRO] Falha ao enviar '{feed}': {e}")
+    print("[Adafruit IO] Envio do bloco finalizado.\n")
 
 def monitor(args):
     setores = []
@@ -52,6 +68,13 @@ def monitor(args):
             setor['estado'] = True
             setor['vagasOcupadas'] = 0
             setor['mudou_estado'] = False 
+            
+            # Adicionado controle 'primeira_leitura_feita' para cada vaga
+            setor['estabilidade_vagas'] = {
+                i: {"estado_atual": False, "contador": 0, "primeira_leitura_feita": False} 
+                for i in range(len(s_json['coordenadas']))
+            }
+            
             setores.append(setor)
     except Exception as e:
         print(f"Erro na leitura e processamento da estrutura JSON: {e}")
@@ -69,7 +92,6 @@ def monitor(args):
                 os.makedirs('logs')
                 
             caminho_csv = f"logs/log_{data_atual}.csv"
-            # Verifica a necessidade de criar a linha de cabeçalho
             arquivo_novo = not os.path.exists(caminho_csv)
             
             log_file = open(caminho_csv, 'a', newline='', encoding='utf-8')
@@ -82,7 +104,12 @@ def monitor(args):
             print(f"Impossivel criar ou abrir o arquivo log CSV: {err}")
 
     camerasAtivas = len(setores)
-    ultimoEnvio = 0
+    
+    # Gerenciamento de tempo de envio
+    ultimoEnvio = 0  
+    primeiro_envio_obrigatorio = True
+    
+    # Armazenam o último estado enviado para comparar mudanças reais
     ultima_porcentagem = -1
     ultima_direcao_enviada = ""
     ultima_string_log = ""
@@ -112,7 +139,9 @@ def monitor(args):
         melhor_setor_direcao = "up"
         max_vagas_livres = -1
         
-        # 1. PROCESSAMENTO DE FRAMES E DETECÇÃO DE VAGAS
+        # Variável para rastrear se TODAS as vagas de TODOS os setores ativos completaram a checagem inicial
+        todas_vagas_estabilizadas = True
+
         for setor in setores:
             if setor['estado']:
                 (setor['grabbed'], setor['frame']) = setor['camera'].read()
@@ -140,10 +169,30 @@ def monitor(args):
                         vaga_suave = cv2.GaussianBlur(vaga_crop, (5, 5), 0)
                         _, desvio_padrao = cv2.meanStdDev(vaga_suave)
                         variancia = desvio_padrao[0][0] ** 2
-                        vaga_ocupada = variancia > LIMIAR_VARIANCIA
+                        leitura_instantanea = variancia > LIMIAR_VARIANCIA
                     else:
-                        vaga_ocupada = False
+                        leitura_instantanea = False
                     
+                    dados_vaga = setor['estabilidade_vagas'][idx]
+                    
+                    # Se for o primeiríssimo frame do sistema, força o estado inicial para evitar o delay do contador do zero
+                    if not dados_vaga['primeira_leitura_feita']:
+                        dados_vaga['estado_atual'] = leitura_instantanea
+                        dados_vaga['primeira_leitura_feita'] = True
+                    
+                    if leitura_instantanea == dados_vaga['estado_atual']:
+                        dados_vaga['contador'] = 0
+                    else:
+                        dados_vaga['contador'] += 1
+                        if dados_vaga['contador'] >= FRAMES_CONFIRMACAO:
+                            dados_vaga['estado_atual'] = leitura_instantanea
+                            dados_vaga['contador'] = 0
+                    
+                    # Se alguma vaga ainda estiver no meio do processo de contagem inicial de estabilização, segura o envio
+                    if dados_vaga['contador'] > 0 and primeiro_envio_obrigatorio:
+                        todas_vagas_estabilizadas = False
+
+                    vaga_ocupada = dados_vaga['estado_atual']
                     chave_vaga = (setor['id'], idx)
                     
                     if vaga_ocupada:
@@ -187,24 +236,17 @@ def monitor(args):
                 camera = cv2.putText(camera, titulo, (20, 35), cv2.FONT_HERSHEY_SIMPLEX, 1, (30, 15, 10), 2, cv2.LINE_AA)
                 camera = cv2.putText(camera, vagas_str, (width-len(vagas_str)*18-30, 35), cv2.FONT_HERSHEY_SIMPLEX, 1, (30, 15, 10), 2, cv2.LINE_AA)
 
-                if args["log"] == 1:
-                    veiculos = abs(ocupadas - setor['vagasOcupadas'])
-                    if veiculos != 0:
-                        acao = ''
-                        if setor['vagasOcupadas'] > ocupadas:
-                            acao = "Saida"
-                        else:
-                            acao = "Entrada"
-                        
-                        setor['vagasOcupadas'] = ocupadas
-                        
-                        if log_file is not None and csv_writer is not None:
-                            try:
-                                # Escrita estruturada em formato CSV com delimitador ';'
-                                csv_writer.writerow([data, acao, setor['nomeSetor'], vagas_str])
-                                log_file.flush()
-                            except:
-                                print("Erro local: Falha ao gravar dados no arquivo CSV.")
+                veiculos = ocupadas - setor['vagasOcupadas']
+                if veiculos != 0:
+                    acao = "Entrada" if veiculos > 0 else "Saida"
+                    setor['vagasOcupadas'] = ocupadas
+                    
+                    if args["log"] == 1 and log_file is not None and csv_writer is not None:
+                        try:
+                            csv_writer.writerow([data, acao, setor['nomeSetor'], vagas_str])
+                            log_file.flush()
+                        except Exception as e:
+                            print(f"Erro log CSV: {e}")
                             
                 saida.append(camera)
             else:
@@ -217,7 +259,6 @@ def monitor(args):
                     'txt': f"{setor['nomeSetor']}: Transmissão interrompida"
                 })
 
-        # 2. MONTAGEM DA IMAGEM FINAL (OUT)
         if len(saida) > 0:
             if len(saida) == 1:
                 out = saida[0]
@@ -249,7 +290,6 @@ def monitor(args):
             cv2.rectangle(out, (0, 1080), (300, 1040), (200, 200, 200), -1)
             out = cv2.putText(out, data, (20, 1068), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (35, 35, 35), 2, cv2.LINE_AA)
 
-        # 3. ENVIO DOS DADOS E DA IMAGEM PARA O ADAFRUIT IO
         string_direcao_final = f"arrow-circle-{melhor_setor_direcao}"
 
         if totalVagas > 0:
@@ -276,104 +316,65 @@ def monitor(args):
                         maior_qtd_livres = livres_atual
                         nome_setor_mais_vago = s_verificar['nomeSetor']
 
-            if time.time() - ultimoEnvio > 20:
-                houve_alteracao_real = (
-                    qualquer_mudanca or 
-                    porcentagem != ultima_porcentagem or 
-                    string_direcao_final != ultima_direcao_enviada or
-                    log_consolidado_todos_setores != ultima_string_log or
-                    dado_quantidade_string != ultimo_dado_quantidade
-                )
-                
-                if houve_alteracao_real:
-                    ultimoEnvio = time.time() 
-                    
-                    try:
-                        clientREST.send('tem-vaga-ali.ocupacao', porcentagem)
-                        ultima_porcentagem = porcentagem
-                    except Exception as e: print(f"Erro feed ocupacao: {e}")
-                    time.sleep(ADAFRUIT_SEND_INTERVAL)
-                    
-                    try:
-                        clientREST.send('tem-vaga-ali.direction', string_direcao_final)
-                        ultima_direcao_enviada = string_direcao_final
-                    except Exception as e: print(f"Erro feed direction: {e}")
-                    time.sleep(ADAFRUIT_SEND_INTERVAL)
-                    
-                    try:
-                        clientREST.send('tem-vaga-ali.contador', contador_giro)
-                    except Exception as e: print(f"Erro feed contador: {e}")
-                    time.sleep(ADAFRUIT_SEND_INTERVAL)
-                    
-                    try:
-                        clientREST.send('tem-vaga-ali.pico', horario_pico_string)
-                    except Exception as e: print(f"Erro feed pico: {e}")
-                    time.sleep(ADAFRUIT_SEND_INTERVAL)
-                    
-                    try:
-                        clientREST.send('tem-vaga-ali.tempo-medio', media_tempo_minutos)
-                    except Exception as e: print(f"Erro feed tempo-medio: {e}")
-                    time.sleep(ADAFRUIT_SEND_INTERVAL)
-                    
-                    try:
-                        clientREST.send('tem-vaga-ali.quantidade', dado_quantidade_string)
-                        ultimo_dado_quantidade = dado_quantidade_string
-                    except Exception as e: print(f"Erro feed quantidade: {e}")
-                    time.sleep(ADAFRUIT_SEND_INTERVAL)
-                    
-                    try:
-                        clientREST.send('tem-vaga-ali.setor-mais-vago', nome_setor_mais_vago)
-                    except Exception as e: print(f"Erro feed setor-mais-vago: {e}")
-                    time.sleep(ADAFRUIT_SEND_INTERVAL)
-                    
-                    if log_consolidado_todos_setores != ultima_string_log:
-                        try:
-                            clientREST.send('tem-vaga-ali.log', log_consolidado_todos_setores)
-                            ultima_string_log = log_consolidado_todos_setores
-                        except Exception as e: print(f"Erro feed log: {e}")
-                        time.sleep(ADAFRUIT_SEND_INTERVAL)
-                            
-                    if out is not None:
-                        try:
-                            LIMITE_ADAFRUIT = 100000 
-                            
-                            if LIMITE_ADAFRUIT > 1024:
-                                out_processada = cv2.resize(out, (320, 180))
-                                qualidade_jpeg = 35
-                            else:
-                                out_cinza = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
-                                out_processada = cv2.resize(out_cinza, (80, 45))
-                                qualidade_jpeg = 15
-                            
-                            _, buffer = cv2.imencode('.jpg', out_processada, [int(cv2.IMWRITE_JPEG_QUALITY), qualidade_jpeg])
-                            
-                            import base64
-                            captura_b64 = base64.b64encode(buffer).decode('utf-8')
-                            string_payload_imagem = captura_b64
-                            
-                            tamanho_bytes = len(string_payload_imagem.encode('utf-8'))
-                            
-                            if string_payload_imagem != ultima_captura_b64:
-                                if tamanho_bytes <= LIMITE_ADAFRUIT:
-                                    from Adafruit_IO import Client
-                                    client_imagem = Client(username=access.USERNAME, key=access.KEY)
-                                    client_imagem.send('tem-vaga-ali.captura', string_payload_imagem)
-                                    ultima_captura_b64 = string_payload_imagem
-                                    print(f"[Sucesso] Imagem enviada com sucesso! Tamanho: {tamanho_bytes} bytes.")
-                                else:
-                                    print(f"[Aviso] Imagem descartada: tamanho ({tamanho_bytes} bytes) excede o limite.")
-                        except Exception as e: 
-                            print(f"Erro feed captura (Base64): {e}")
+            # Verifica se houve alguma alteração real comparado ao ÚLTIMO envio feito
+            houve_alteracao_real = (
+                qualquer_mudanca or 
+                porcentagem != ultima_porcentagem or 
+                string_direcao_final != ultima_direcao_enviada or
+                log_consolidado_todos_setores != ultima_string_log or
+                dado_quantidade_string != ultimo_dado_quantidade
+            )
+            
+            # CORREÇÃO INTELIGENTE: Só permite o primeiro envio obrigatório se TODAS as vagas terminaram de calcular
+            pode_gerar_primeiro_envio = primeiro_envio_obrigatorio and todas_vagas_estabilizadas
 
-                for s_obj in setores:
-                    s_obj['mudou_estado'] = False
+            # SÓ ENTRA SE: Tiver alteração real (ou boot estabilizado) E se já passou os 30 segundos do último bloco enviado
+            if (houve_alteracao_real or pode_gerar_primeiro_envio) and (time.time() - ultimoEnvio > ADAFRUIT_SEND_INTERVAL):
+                
+                bloco_atual = []
+                bloco_atual.append(('tem-vaga-ali.ocupacao', porcentagem))
+                bloco_atual.append(('tem-vaga-ali.direction', string_direcao_final))
+                bloco_atual.append(('tem-vaga-ali.contador', contador_giro))
+                bloco_atual.append(('tem-vaga-ali.pico', horario_pico_string))
+                bloco_atual.append(('tem-vaga-ali.tempo-medio', media_tempo_minutos))
+                bloco_atual.append(('tem-vaga-ali.quantidade', dado_quantidade_string))
+                bloco_atual.append(('tem-vaga-ali.setor-mais-vago', nome_setor_mais_vago))
+                bloco_atual.append(('tem-vaga-ali.log', log_consolidado_todos_setores))
+
+                if out is not None:
+                    try:
+                        LIMITE_ADAFRUIT = 100000 
+                        out_processada = cv2.resize(out, (320, 180))
+                        qualidade_jpeg = 35
+                        _, buffer = cv2.imencode('.jpg', out_processada, [int(cv2.IMWRITE_JPEG_QUALITY), qualidade_jpeg])
+                        
+                        import base64
+                        captura_b64 = base64.b64encode(buffer).decode('utf-8')
+                        bloco_atual.append(('tem-vaga-ali.captura', captura_b64))
+                    except Exception as e:
+                        print(f"Erro ao preparar imagem: {e}")
+
+                # Dispara o bloco inteiro para rodar em background 
+                thr = threading.Thread(target=enviar_bloco_adafruit, args=(bloco_atual,))
+                thr.start()
+
+                ultimoEnvio = time.time()
+                ultima_porcentagem = porcentagem
+                ultima_direcao_enviada = string_direcao_final
+                ultima_string_log = log_consolidado_todos_setores
+                ultimo_dado_quantidade = dado_quantidade_string
+                
+                if pode_gerar_primeiro_envio:
+                    primeiro_envio_obrigatorio = False
+
+            for s_obj in setores:
+                s_obj['mudou_estado'] = False
 
         if disabled_all_streams := (camerasAtivas == 0):
             if log_file is not None:
                 log_file.close()
             exit(0)
 
-        # 4. EXIBIÇÃO LOCAL DA JANELA
         if out is not None:
             nomeJanela = "Monitoramento"
             cv2.namedWindow(nomeJanela, cv2.WND_PROP_FULLSCREEN)
