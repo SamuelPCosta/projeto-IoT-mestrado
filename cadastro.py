@@ -1,9 +1,12 @@
 import cv2  # type: ignore
+import json
+import os
 import funcoesComuns as func
 import monitorar as m
 
 # Espaçamento entre blocos vizinhos (em pixels)
 ESPACO_VAGAS = 10
+ARQUIVO_BANCO = 'setores.json'
 
 def addFaixa(exibicao):
     return cv2.rectangle(exibicao, (0, 0), (1280, 40), (200, 200, 200), -1)
@@ -53,22 +56,20 @@ def cadastrar_faixa_vagas(image, args):
         qtd_vagas = int(input(f"Quantas vagas existem nesta faixa selecionada? "))
         print("-" * 40)
 
-        # OTIMIZAÇÃO GEOMÉTRICA: Mapeamento contínuo baseado em float para evitar perda por divisão inteira
         largura_vaga_float = largura_total / qtd_vagas
 
         for i in range(qtd_vagas):
-            # Calcula os limites brutos exatos sem truncamento cumulativo
             x1_bruto = x_inicial + (i * largura_vaga_float)
             x2_bruto = x1_bruto + largura_vaga_float
             
-            # Aplica o recuo de margem horizontal simetricamente
             x1_vaga = int(x1_bruto + (ESPACO_VAGAS / 2))
             x2_vaga = int(x2_bruto - (ESPACO_VAGAS / 2))
             y1_vaga = y_inicial
             y2_vaga = y_inicial + altura
 
             if x2_vaga > x1_vaga:
-                coordenadas_totais.append(f"{x1_vaga},{y1_vaga},{x2_vaga},{y2_vaga}")
+                # Armazena diretamente como lista numérica dentro da estrutura JSON posterior
+                coordenadas_totais.append([x1_vaga, y1_vaga, x2_vaga, y2_vaga])
                 cv2.rectangle(output_img, (x1_vaga, y1_vaga), (x2_vaga, y2_vaga), (255, 0, 0), 2)
 
         print("\nDeseja delimitar mais uma faixa de vagas para este mesmo setor?")
@@ -79,15 +80,13 @@ def cadastrar_faixa_vagas(image, args):
             loop_cadastro = False
         print("\n")
 
-    string_coordenadas = ":".join(coordenadas_totais) + ":"
-
     exibicao = output_img.copy()
     addFaixa(exibicao)
     info = f"Pressione [ENTER] para confirmar ou [R] para refazer o setor {args['setor']}"
     exibicao = addInstrucao(exibicao, info)
     cv2.imshow("Vagas Geradas", exibicao)
 
-    return string_coordenadas, direcao
+    return coordenadas_totais, direcao
 
 
 def addSector(args):
@@ -112,18 +111,28 @@ def addSector(args):
 
     key = cv2.waitKey(0)
     if key == 13:
-        linhas = 0
-        try:
-            file = open('setores.txt', 'r')
-            linhas = sum(1 for l in file)
-            file.close()
-        except:
-            pass
+        banco_dados = []
+        if os.path.exists(ARQUIVO_BANCO):
+            try:
+                with open(ARQUIVO_BANCO, 'r') as f:
+                    banco_dados = json.load(f)
+            except:
+                pass
 
-        with open('setores.txt', 'a+') as file:
-            id_setor = lines = linhas + 1
-            file.write(f"{id_setor};{args['video']};{args['setor']};{direcao};{coordenadas}\n")
-        print(f"Setor {args['setor']} ({direcao}) cadastrado com sucesso!")
+        id_setor = len(banco_dados) + 1
+        novo_setor = {
+            "id": str(id_setor),
+            "video": args['video'],
+            "nomeSetor": args['setor'],
+            "direcao": direcao,
+            "coordenadas": coordenadas
+        }
+        banco_dados.append(novo_setor)
+
+        with open(ARQUIVO_BANCO, 'w') as f:
+            json.dump(banco_dados, f, indent=4)
+            
+        print(f"Setor {args['setor']} ({direcao}) cadastrado com sucesso no JSON!")
         
     elif key == 114 or key == 82:
         cv2.destroyWindow(nomeJanela)
@@ -148,33 +157,34 @@ def addSector(args):
 
 
 def delete():
-    try:
-        with open('setores.txt', 'r') as file:
-            print("Lista de setores:")
-            linhas = 0
-            for l in file:
-                print(l.split(';')[0] + " - " + l.split(';')[2])
-                linhas += 1
-            setor = int(input("Informe a id do setor a ser excluído: "))
-    except:
-        print("Arquivo nao encontrado!")
+    if not os.path.exists(ARQUIVO_BANCO):
+        print("Banco de dados JSON não encontrado!")
         exit(0)
 
-    with open('setores.txt', 'r') as file:
-        lines = file.readlines()
-        ptr = 1
-
-        if setor > linhas:
-            print("Setor não encontrado")
-            exit(0)
+    try:
+        with open(ARQUIVO_BANCO, 'r') as f:
+            banco_dados = json.load(f)
             
-        with open('setores.txt', 'w') as fw:
-            for line in lines:
-                if ptr < setor:
-                    fw.write(line)
-                if ptr > setor:
-                    corrigido = int(line.split(';')[0]) - 1
-                    partes = line.split(';')
-                    fw.write(f"{corrigido};{partes[1]};{partes[2]};{partes[3]};{partes[4]}")
-                ptr += 1
-            print("Deletado")
+        print("Lista de setores:")
+        for s in banco_dados:
+            print(f"{s['id']} - {s['nomeSetor']}")
+            
+        setor_id = input("Informe a id do setor a ser excluído: ")
+    except Exception as e:
+        print(f"Erro ao ler banco de dados: {e}")
+        exit(0)
+
+    novo_banco = [s for s in banco_dados if s['id'] != setor_id]
+
+    if len(novo_banco) == len(banco_dados):
+        print("Setor não encontrado")
+        exit(0)
+
+    # Reordena sequencialmente os IDs restantes
+    for idx, s in enumerate(novo_banco):
+        s['id'] = str(idx + 1)
+
+    with open(ARQUIVO_BANCO, 'w') as f:
+        json.dump(novo_banco, f, indent=4)
+        
+    print("Deletado!")
