@@ -18,18 +18,50 @@ except Exception as e:
     print(f"[Erro Fatal] Não foi possível carregar as credenciais de access.py: {e}")
     exit(0)
 
-# VARIÁVEL DE AJUSTE FINO (SENSIBILIDADE DA VALIDAÇÃO ESTATÍSTICA)
+# VARIÁVEIS GLOBAIS DE AJUSTE DINÂMICO
 LIMIAR_VARIANCIA = 450.0 
 
-# CONSTANTE DE TEMPO DO ADAFRUIT
-ADAFRUIT_SEND_INTERVAL = 30  # Intervalo estrito de 30 segundos após envio em bloco
+# Matriz Look-Up Table (LUT) para aplicar o Gamma de forma ultra rápida
+TABELA_GAMMA = np.array([i for i in range(256)]).astype("uint8")
+
+# CONSTANTES DE TEMPO DO ADAFRUIT
+ADAFRUIT_SEND_INTERVAL = 30  
+ADAFRUIT_RECV_INTERVAL = 1   
 ARQUIVO_BANCO = 'setores.json'
 FRAMES_CONFIRMACAO = 15 
 
 def grid(lista):
     return cv2.vconcat([cv2.hconcat(im_list_h) for im_list_h in lista])
 
-# Função executada em segundo plano para enviar o bloco de dados sem congelar a tela
+# Função em background para ler a luminosidade e fazer a COMPENSAÇÃO INVERSA de Gamma
+def atualizar_luminosidade_background():
+    global LIMIAR_VARIANCIA, TABELA_GAMMA
+
+    try:
+        print("[Adafruit IO] Lendo feed de luminosidade...")
+
+        dados_feed = clientREST.receive('tem-vaga-ali.luminosidade')
+        valor_0_a_100 = float(dados_feed.value)
+
+        valor_0_a_100 = max(0.0, min(100.0, valor_0_a_100))
+
+        LIMIAR_VARIANCIA = 150.0 + (valor_0_a_100 / 100.0) * (800.0 - 150.0)
+
+        gamma = 0.4 + (valor_0_a_100 / 100.0) * (1.8 - 0.4)
+
+        TABELA_GAMMA = np.array(
+            [((i / 255.0) ** gamma) * 255 for i in range(256)],
+            dtype=np.uint8
+        )
+
+        print(f" -> [Sucesso] Ambiente Adafruit: {valor_0_a_100}%")
+        print(f" -> [Limiar] {round(LIMIAR_VARIANCIA, 1)}")
+        print(f" -> [Gamma] {round(gamma, 2)}")
+
+    except Exception as e:
+        print(f" -> [Aviso] Falha ao ler feed de luminosidade: {e}")
+
+# Função executada em segundo plano para enviar o bloco de dados
 def enviar_bloco_adafruit(lista_payloads):
     print(f"\n[Adafruit IO] Iniciando envio em bloco de {len(lista_payloads)} feeds...")
     for feed, payload in lista_payloads:
@@ -41,6 +73,7 @@ def enviar_bloco_adafruit(lista_payloads):
     print("[Adafruit IO] Envio do bloco finalizado.\n")
 
 def monitor(args):
+    global LIMIAR_VARIANCIA, TABELA_GAMMA
     setores = []
     fps_video = 30
     
@@ -69,7 +102,6 @@ def monitor(args):
             setor['vagasOcupadas'] = 0
             setor['mudou_estado'] = False 
             
-            # Adicionado controle 'primeira_leitura_feita' para cada vaga
             setor['estabilidade_vagas'] = {
                 i: {"estado_atual": False, "contador": 0, "primeira_leitura_feita": False} 
                 for i in range(len(s_json['coordenadas']))
@@ -105,11 +137,15 @@ def monitor(args):
 
     camerasAtivas = len(setores)
     
-    # Gerenciamento de tempo de envio
+    tempo_inicial_boot = time.time()
     ultimoEnvio = 0  
+    ultimoRecebimento = 0 
+    
+    threading.Thread(target=atualizar_luminosidade_background).start()
+    ultimoRecebimento = time.time()
+    
     primeiro_envio_obrigatorio = True
     
-    # Armazenam o último estado enviado para comparar mudanças reais
     ultima_porcentagem = -1
     ultima_direcao_enviada = ""
     ultima_string_log = ""
@@ -139,7 +175,6 @@ def monitor(args):
         melhor_setor_direcao = "up"
         max_vagas_livres = -1
         
-        # Variável para rastrear se TODAS as vagas de TODOS os setores ativos completaram a checagem inicial
         todas_vagas_estabilizadas = True
 
         for setor in setores:
@@ -152,6 +187,11 @@ def monitor(args):
             if setor['estado'] and setor['frame'] is not None:
                 setor['isVideo'] = True
                 camera = cv2.resize(setor['frame'], frameSize)
+                
+                # --- NOVO FILTRO: CORREÇÃO DE GAMMA DINÂMICA VIA LUT ---
+                # Muito mais natural que o brilho bruto, preservando os detalhes visuais
+                camera = cv2.LUT(camera, TABELA_GAMMA)
+                
                 gray = cv2.cvtColor(camera, cv2.COLOR_BGR2GRAY)
                 
                 height = frameSize[1]
@@ -175,7 +215,6 @@ def monitor(args):
                     
                     dados_vaga = setor['estabilidade_vagas'][idx]
                     
-                    # Se for o primeiríssimo frame do sistema, força o estado inicial para evitar o delay do contador do zero
                     if not dados_vaga['primeira_leitura_feita']:
                         dados_vaga['estado_atual'] = leitura_instantanea
                         dados_vaga['primeira_leitura_feita'] = True
@@ -188,7 +227,6 @@ def monitor(args):
                             dados_vaga['estado_atual'] = leitura_instantanea
                             dados_vaga['contador'] = 0
                     
-                    # Se alguma vaga ainda estiver no meio do processo de contagem inicial de estabilização, segura o envio
                     if dados_vaga['contador'] > 0 and primeiro_envio_obrigatorio:
                         todas_vagas_estabilizadas = False
 
@@ -316,7 +354,6 @@ def monitor(args):
                         maior_qtd_livres = livres_atual
                         nome_setor_mais_vago = s_verificar['nomeSetor']
 
-            # Verifica se houve alguma alteração real comparado ao ÚLTIMO envio feito
             houve_alteracao_real = (
                 qualquer_mudanca or 
                 porcentagem != ultima_porcentagem or 
@@ -325,47 +362,51 @@ def monitor(args):
                 dado_quantidade_string != ultimo_dado_quantidade
             )
             
-            # CORREÇÃO INTELIGENTE: Só permite o primeiro envio obrigatório se TODAS as vagas terminaram de calcular
             pode_gerar_primeiro_envio = primeiro_envio_obrigatorio and todas_vagas_estabilizadas
 
-            # SÓ ENTRA SE: Tiver alteração real (ou boot estabilizado) E se já passou os 30 segundos do último bloco enviado
-            if (houve_alteracao_real or pode_gerar_primeiro_envio) and (time.time() - ultimoEnvio > ADAFRUIT_SEND_INTERVAL):
+            # Fluxo de Leitura (Independente a cada 5 segundos)
+            if (time.time() - ultimoRecebimento > ADAFRUIT_RECV_INTERVAL):
+                threading.Thread(target=atualizar_luminosidade_background).start()
+                ultimoRecebimento = time.time()
+
+            # Fluxo de Envio (A cada 30 segundos se houver alteração)
+            if (time.time() - ultimoEnvio > ADAFRUIT_SEND_INTERVAL):
+                if houve_alteracao_real or pode_gerar_primeiro_envio:
+                    bloco_atual = []
+                    bloco_atual.append(('tem-vaga-ali.ocupacao', porcentagem))
+                    bloco_atual.append(('tem-vaga-ali.direction', string_direcao_final))
+                    bloco_atual.append(('tem-vaga-ali.contador', contador_giro))
+                    bloco_atual.append(('tem-vaga-ali.pico', horario_pico_string))
+                    bloco_atual.append(('tem-vaga-ali.tempo-medio', media_tempo_minutos))
+                    bloco_atual.append(('tem-vaga-ali.quantidade', dado_quantidade_string))
+                    bloco_atual.append(('tem-vaga-ali.setor-mais-vago', nome_setor_mais_vago))
+                    bloco_atual.append(('tem-vaga-ali.log', log_consolidado_todos_setores))
+
+                    if out is not None:
+                        try:
+                            # A captura enviada para a nuvem também levará a compensação visual de Gamma aplicada
+                            LIMITE_ADAFRUIT = 100000 
+                            out_processada = cv2.resize(out, (320, 180))
+                            qualidade_jpeg = 35
+                            _, buffer = cv2.imencode('.jpg', out_processada, [int(cv2.IMWRITE_JPEG_QUALITY), qualidade_jpeg])
+                            
+                            import base64
+                            captura_b64 = base64.b64encode(buffer).decode('utf-8')
+                            bloco_atual.append(('tem-vaga-ali.captura', captura_b64))
+                        except Exception as e:
+                            print(f"Erro ao preparar imagem: {e}")
+
+                    threading.Thread(target=enviar_bloco_adafruit, args=(bloco_atual,)).start()
+
+                    ultima_porcentagem = porcentagem
+                    ultima_direcao_enviada = string_direcao_final
+                    ultima_string_log = log_consolidado_todos_setores
+                    ultimo_dado_quantidade = dado_quantidade_string
+                    
+                    if pode_gerar_primeiro_envio:
+                        primeiro_envio_obrigatorio = False
                 
-                bloco_atual = []
-                bloco_atual.append(('tem-vaga-ali.ocupacao', porcentagem))
-                bloco_atual.append(('tem-vaga-ali.direction', string_direcao_final))
-                bloco_atual.append(('tem-vaga-ali.contador', contador_giro))
-                bloco_atual.append(('tem-vaga-ali.pico', horario_pico_string))
-                bloco_atual.append(('tem-vaga-ali.tempo-medio', media_tempo_minutos))
-                bloco_atual.append(('tem-vaga-ali.quantidade', dado_quantidade_string))
-                bloco_atual.append(('tem-vaga-ali.setor-mais-vago', nome_setor_mais_vago))
-                bloco_atual.append(('tem-vaga-ali.log', log_consolidado_todos_setores))
-
-                if out is not None:
-                    try:
-                        LIMITE_ADAFRUIT = 100000 
-                        out_processada = cv2.resize(out, (320, 180))
-                        qualidade_jpeg = 35
-                        _, buffer = cv2.imencode('.jpg', out_processada, [int(cv2.IMWRITE_JPEG_QUALITY), qualidade_jpeg])
-                        
-                        import base64
-                        captura_b64 = base64.b64encode(buffer).decode('utf-8')
-                        bloco_atual.append(('tem-vaga-ali.captura', captura_b64))
-                    except Exception as e:
-                        print(f"Erro ao preparar imagem: {e}")
-
-                # Dispara o bloco inteiro para rodar em background 
-                thr = threading.Thread(target=enviar_bloco_adafruit, args=(bloco_atual,))
-                thr.start()
-
                 ultimoEnvio = time.time()
-                ultima_porcentagem = porcentagem
-                ultima_direcao_enviada = string_direcao_final
-                ultima_string_log = log_consolidado_todos_setores
-                ultimo_dado_quantidade = dado_quantidade_string
-                
-                if pode_gerar_primeiro_envio:
-                    primeiro_envio_obrigatorio = False
 
             for s_obj in setores:
                 s_obj['mudou_estado'] = False
