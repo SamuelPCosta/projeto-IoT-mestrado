@@ -11,28 +11,22 @@ import monitorar as monitor
 
 def main():
     func.header()
-    
-    # Criar uma tela cinza nativa em FULL HD (1080p)
-    tela_menu = np.zeros((1080, 1920, 3), dtype="uint8")
+    tela_menu = np.zeros((720, 1280, 3), dtype="uint8")
     tela_menu[:] = (240, 240, 240)
     
-    cv2.rectangle(tela_menu, (0, 0), (1920, 350), (200, 200, 200), -1)
+    cv2.rectangle(tela_menu, (0, 0), (1280, 250), (200, 200, 200), -1)
+    cad.putTextOpenCV(tela_menu, "SELECIONE UMA OPCAO:", (30, 45), tamanho_fonte=1.1, cor=(0, 0, 0), espessura=3)
+    cad.putTextOpenCV(tela_menu, "[1] Monitorar Setor", (50, 100), tamanho_fonte=0.9, espessura=2)
+    cad.putTextOpenCV(tela_menu, "[2] Cadastrar Novo Setor", (50, 150), tamanho_fonte=0.9, espessura=2)
+    cad.putTextOpenCV(tela_menu, "[3] Deletar Setor", (50, 200), tamanho_fonte=0.9, espessura=2)
+    cad.putTextOpenCV(tela_menu, "[ESC] Sair", (50, 240), tamanho_fonte=0.9, cor=(0, 0, 180), espessura=2)
     
-    # Letras grandes usando FONT_HERSHEY_SIMPLEX sem acentos
-    cad.putTextOpenCV(tela_menu, "SELECIONE UMA OPCAO:", (40, 60), tamanho_fonte=1.5, cor=(0, 0, 0), espessura=4)
-    cad.putTextOpenCV(tela_menu, "[1] Monitorar Setor", (60, 130), tamanho_fonte=1.2, espessura=3)
-    cad.putTextOpenCV(tela_menu, "[2] Cadastrar Novo Setor", (60, 200), tamanho_fonte=1.2, espessura=3)
-    cad.putTextOpenCV(tela_menu, "[3] Deletar Setor", (60, 270), tamanho_fonte=1.2, espessura=3)
-    cad.putTextOpenCV(tela_menu, "[ESC] Sair", (60, 330), tamanho_fonte=1.2, cor=(0, 0, 180), espessura=3)
-    
-    # Configurar a janela em Full Screen
     nome_janela = "Cadastro/Exclusao via Interface"
     cv2.namedWindow(nome_janela, cv2.WINDOW_NORMAL)
     cv2.setWindowProperty(nome_janela, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
     
     cv2.imshow(nome_janela, tela_menu)
     
-    # Aguarda a decisao do usuario
     while True:
         key = cv2.waitKey(0) & 0xFF
         if key == ord('1'):

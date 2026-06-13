@@ -20,6 +20,7 @@ except Exception as e:
 
 # VARIÁVEIS GLOBAIS DE AJUSTE DINÂMICO
 LIMIAR_VARIANCIA = 450.0 
+EXIBIR_MARCACOES = True
 
 # Matriz Look-Up Table (LUT) para aplicar o Gamma de forma ultra rápida
 TABELA_GAMMA = np.array([i for i in range(256)]).astype("uint8")
@@ -35,29 +36,28 @@ def grid(lista):
 
 # Função em background para ler a luminosidade e fazer a COMPENSAÇÃO INVERSA de Gamma
 def atualizar_luminosidade_background():
-    global LIMIAR_VARIANCIA, TABELA_GAMMA
+    global LIMIAR_VARIANCIA, TABELA_GAMMA, EXIBIR_MARCACOES
 
+    # 1. Leitura do feed de marcações (Verifica string "true" ou "false")
+    try:
+        dados_marcacoes = clientREST.receive('tem-vaga-ali.marcacoes')
+        status_string = str(dados_marcacoes.value).strip().lower()
+        EXIBIR_MARCACOES = status_string == "true"
+    except Exception as e:
+        print(f" -> [Aviso] Falha ao ler feed de marcacoes: {e}")
+
+    # 2. Leitura do feed de luminosidade
     try:
         print("[Adafruit IO] Lendo feed de luminosidade...")
-
         dados_feed = clientREST.receive('tem-vaga-ali.luminosidade')
         valor_0_a_100 = float(dados_feed.value)
-
         valor_0_a_100 = max(0.0, min(100.0, valor_0_a_100))
-
-        LIMIAR_VARIANCIA = 150.0 + (valor_0_a_100 / 100.0) * (800.0 - 150.0)
-
+        LIMIAR_VARIANCIA = 500
         gamma = 0.4 + (valor_0_a_100 / 100.0) * (1.8 - 0.4)
-
         TABELA_GAMMA = np.array(
             [((i / 255.0) ** gamma) * 255 for i in range(256)],
             dtype=np.uint8
         )
-
-        print(f" -> [Sucesso] Ambiente Adafruit: {valor_0_a_100}%")
-        print(f" -> [Limiar] {round(LIMIAR_VARIANCIA, 1)}")
-        print(f" -> [Gamma] {round(gamma, 2)}")
-
     except Exception as e:
         print(f" -> [Aviso] Falha ao ler feed de luminosidade: {e}")
 
@@ -235,13 +235,15 @@ def monitor(args):
                     
                     if vaga_ocupada:
                         ocupadas += 1
-                        cv2.rectangle(camera, (x, y), (w, h), (0, 0, 255), 4)
+                        if EXIBIR_MARCACOES:
+                            cv2.rectangle(camera, (x, y), (w, h), (0, 0, 255), 4)
                         
                         if chave_vaga not in vagas_estacionadas:
                             vagas_estacionadas[chave_vaga] = time.time()
                             contador_giro += 1 
                     else:
-                        cv2.rectangle(camera, (x, y), (w, h), (0, 255, 0), 4)
+                        if EXIBIR_MARCACOES: 
+                            cv2.rectangle(camera, (x, y), (w, h), (0, 255, 0), 4)
                         
                         if chave_vaga in vagas_estacionadas:
                             tempo_gasto = time.time() - vagas_estacionadas[chave_vaga]
