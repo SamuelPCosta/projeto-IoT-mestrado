@@ -118,22 +118,22 @@ def monitor(args):
     log_file = None
     csv_writer = None
     
-    if args["log"] == 1:
-        try:
-            if not os.path.exists('logs'):
-                os.makedirs('logs')
-                
-            caminho_csv = f"logs/log_{data_atual}.csv"
-            arquivo_novo = not os.path.exists(caminho_csv)
+    #if args["log"] == 1:
+    try:
+        if not os.path.exists('logs'):
+            os.makedirs('logs')
             
-            log_file = open(caminho_csv, 'a', newline='', encoding='utf-8')
-            csv_writer = csv.writer(log_file, delimiter=';')
-            
-            if arquivo_novo:
-                csv_writer.writerow(['Data/Hora', 'Acao', 'Setor', 'Ocupacao'])
-                log_file.flush()
-        except Exception as err:
-            print(f"Impossivel criar ou abrir o arquivo log CSV: {err}")
+        caminho_csv = f"logs/log_{data_atual}.csv"
+        arquivo_novo = not os.path.exists(caminho_csv)
+        
+        log_file = open(caminho_csv, 'a', newline='', encoding='utf-8')
+        csv_writer = csv.writer(log_file, delimiter=';')
+        
+        if arquivo_novo:
+            csv_writer.writerow(['Data/Hora', 'Acao', 'Setor', 'Ocupacao'])
+            log_file.flush()
+    except Exception as err:
+        print(f"Impossivel criar ou abrir o arquivo log CSV: {err}")
 
     camerasAtivas = len(setores)
     
@@ -279,7 +279,7 @@ def monitor(args):
                     acao = "Entrada" if veiculos > 0 else "Saida"
                     setor['vagasOcupadas'] = ocupadas
                     
-                    if args["log"] == 1 and log_file is not None and csv_writer is not None:
+                    if log_file is not None and csv_writer is not None:
                         try:
                             csv_writer.writerow([data, acao, setor['nomeSetor'], vagas_str])
                             log_file.flush()
@@ -386,10 +386,10 @@ def monitor(args):
                         try:
                             # A captura enviada para a nuvem também levará a compensação visual de Gamma aplicada
                             LIMITE_ADAFRUIT = 100000 
-                            out_processada = cv2.resize(out, (320, 180))
-                            qualidade_jpeg = 35
+                            out_processada = cv2.resize(out, (640, 360))
+                            qualidade_jpeg = 55  # Equilíbrio entre nitidez e tamanho de arquivo
                             _, buffer = cv2.imencode('.jpg', out_processada, [int(cv2.IMWRITE_JPEG_QUALITY), qualidade_jpeg])
-                            
+
                             import base64
                             captura_b64 = base64.b64encode(buffer).decode('utf-8')
                             bloco_atual.append(('tem-vaga-ali.captura', captura_b64))
